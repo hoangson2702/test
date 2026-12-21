@@ -51,5 +51,5 @@ dependencies {
     // TLS 1.3 + SPAKE2 cho ghép đôi
     implementation("org.conscrypt:conscrypt-android:2.5.3")
     // Tạo chứng chỉ tự ký cho khoá ADB
-    implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
+    implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
 }
