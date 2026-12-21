@@ -30,6 +30,18 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        // Android 15+: nội dung tràn viền -> chừa chỗ cho thanh trạng thái, thanh điều hướng, bàn phím
+     supportActionBar?.hide()
+     val root = findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0)
+     androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+         val b = insets.getInsets(
+             androidx.core.view.WindowInsetsCompat.Type.systemBars() or
+                 androidx.core.view.WindowInsetsCompat.Type.displayCutout() or
+                 androidx.core.view.WindowInsetsCompat.Type.ime()
+         )
+         v.setPadding(b.left, b.top, b.right, b.bottom)
+         insets
+     }
 
         host = findViewById(R.id.host)
         pairPort = findViewById(R.id.pairPort)
