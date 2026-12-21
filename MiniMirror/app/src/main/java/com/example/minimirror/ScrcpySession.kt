@@ -9,12 +9,12 @@ import android.view.Surface
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbStream
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
-import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlin.random.Random
 
@@ -54,10 +54,12 @@ class ScrcpySession(
     private var serverStream: AdbStream? = null
     private var videoStream: AdbStream? = null
     private var controlStream: AdbStream? = null
-    @Volatile private var controlOut: OutputStream? = null
-    private val controlExec = Executors.newSingleThreadExecutor()
+    // Gom các lệnh chạm lại, gửi một lần: libadb phải chờ máy đích xác nhận sau mỗi lần ghi,
+    // nên ghi từng sự kiện riêng lẻ sẽ khiến cảm ứng trễ dần.
+    private val ctlLock = Object()
+    private val ctlPending = ByteArrayOutputStream()
 
-    private var codec: MediaCodec? = null
+    private var decoder: Decoder? = null
     private lateinit var surface: Surface
     private val serverLog = ArrayDeque<String>()
 
@@ -81,11 +83,11 @@ class ScrcpySession(
     fun stop() {
         if (!running) return
         running = false
+        synchronized(ctlLock) { ctlLock.notifyAll() }
         thread(name = "scrcpy-stop") {
             listOf(controlStream, videoStream, serverStream).forEach { s ->
                 runCatching { s?.close() }
             }
-            controlExec.shutdownNow()
         }
     }
 
@@ -126,7 +128,7 @@ class ScrcpySession(
         // Socket 2: control (vì audio=false)
         val control = openWithRetry(adb, socket)
         controlStream = control
-        controlOut = control.openOutputStream()
+        startControlWriter(control.openOutputStream())
         thread(name = "scrcpy-control-rx", isDaemon = true) {
             // Đọc bỏ tin nhắn từ máy đích (clipboard...) để luồng không bị nghẽn
             runCatching {
@@ -210,30 +212,16 @@ class ScrcpySession(
         videoWidth = w
         videoHeight = h
         listener.onVideoSize(w, h)
-
         releaseCodec()
-        val format = MediaFormat.createVideoFormat(mime, w, h).apply {
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, w * h)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
-        }
-        codec = MediaCodec.createDecoderByType(mime).apply {
-            configure(format, surface, null, 0)
-            start()
-        }
+        decoder = Decoder(mime, w, h, surface)
     }
 
-    private val bufferInfo = MediaCodec.BufferInfo()
-
     private fun feed(data: ByteArray, isConfig: Boolean, pts: Long) {
-        val c = codec ?: return
+        val c = decoder?.codec ?: return
         var index: Int
         while (true) {
-            index = c.dequeueInputBuffer(10_000)
+            index = c.dequeueInputBuffer(20_000)
             if (index >= 0) break
-            drain(c)
             if (!running) return
         }
         val buf = c.getInputBuffer(index) ?: return
@@ -248,26 +236,72 @@ class ScrcpySession(
             if (isConfig) 0 else pts,
             if (isConfig) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0,
         )
-        drain(c)
-    }
-
-    private fun drain(c: MediaCodec) {
-        while (true) {
-            val out = c.dequeueOutputBuffer(bufferInfo, 0)
-            when {
-                out >= 0 -> c.releaseOutputBuffer(out, true) // hiển thị ngay, không chờ PTS
-                out == MediaCodec.INFO_TRY_AGAIN_LATER -> return
-                else -> { /* format/buffers changed: tiếp tục */ }
-            }
-        }
     }
 
     private fun releaseCodec() {
-        codec?.let {
-            runCatching { it.stop() }
-            runCatching { it.release() }
+        decoder?.release()
+        decoder = null
+    }
+
+    /**
+     * Bộ giải mã có luồng hiển thị riêng: khung nào giải mã xong là lên màn hình ngay.
+     * Nếu bị chậm và có nhiều khung chờ, chỉ hiện khung mới nhất (bỏ khung cũ) để không bị trễ dồn.
+     */
+    private class Decoder(mime: String, w: Int, h: Int, surface: Surface) {
+        val codec: MediaCodec = MediaCodec.createDecoderByType(mime)
+        @Volatile private var alive = true
+        private val renderThread: Thread
+
+        init {
+            try {
+                codec.configure(format(mime, w, h, boost = true), surface, null, 0)
+            } catch (e: Exception) {
+                // Một số máy không nhận KEY_OPERATING_RATE: cấu hình lại không có nó
+                codec.reset()
+                codec.configure(format(mime, w, h, boost = false), surface, null, 0)
+            }
+            codec.start()
+            renderThread = thread(name = "scrcpy-render", isDaemon = true) { renderLoop() }
         }
-        codec = null
+
+        private fun renderLoop() {
+            val info = MediaCodec.BufferInfo()
+            try {
+                while (alive) {
+                    var idx = codec.dequeueOutputBuffer(info, 10_000)
+                    if (idx < 0) continue
+                    // Còn khung mới hơn đang chờ? -> bỏ khung hiện tại, chỉ hiện khung mới nhất
+                    while (true) {
+                        val next = codec.dequeueOutputBuffer(info, 0)
+                        if (next < 0) break
+                        codec.releaseOutputBuffer(idx, false)
+                        idx = next
+                    }
+                    codec.releaseOutputBuffer(idx, true)
+                }
+            } catch (e: IllegalStateException) {
+                // codec đã bị dừng
+            }
+        }
+
+        fun release() {
+            alive = false
+            runCatching { renderThread.join(300) }
+            runCatching { codec.stop() }
+            runCatching { codec.release() }
+        }
+
+        private fun format(mime: String, w: Int, h: Int, boost: Boolean) =
+            MediaFormat.createVideoFormat(mime, w, h).apply {
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, w * h)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                if (boost) {
+                    setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt()) // chạy xung nhịp cao
+                }
+            }
     }
 
     // ---------------------------------------------------------------- điều khiển
@@ -301,13 +335,26 @@ class ScrcpySession(
 
     private fun send(bytes: ByteArray) {
         if (!running) return
-        runCatching {
-            controlExec.execute {
-                try {
-                    controlOut?.apply { write(bytes); flush() }
-                } catch (e: IOException) {
-                    Log.w(TAG, "control write failed", e)
+        synchronized(ctlLock) {
+            ctlPending.write(bytes)
+            ctlLock.notify()
+        }
+    }
+
+    private fun startControlWriter(out: OutputStream) {
+        thread(name = "scrcpy-control-tx", isDaemon = true) {
+            try {
+                while (running) {
+                    val chunk = synchronized(ctlLock) {
+                        while (running && ctlPending.size() == 0) ctlLock.wait()
+                        if (!running) return@thread
+                        ctlPending.toByteArray().also { ctlPending.reset() }
+                    }
+                    out.write(chunk) // mọi sự kiện đang chờ đi chung một gói
+                    out.flush()
                 }
+            } catch (e: Exception) {
+                if (running) Log.w(TAG, "control write failed", e)
             }
         }
     }
